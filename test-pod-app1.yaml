@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app1-test-pod
+  namespace: chaos-mesh
+  labels:
+    app: app1
+spec:
+  containers:
+    - name: app1
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 3600"]
+      resources:
+        requests:
+          memory: "128Mi"
+          cpu: "50m"
+        limits:
+          memory: "512Mi"
+          cpu: "500m"
+  restartPolicy: Always

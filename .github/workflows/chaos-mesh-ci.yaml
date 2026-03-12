@@ -1,0 +1,171 @@
+name: Chaos Mesh CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Chaos test scenario to run
+        type: choice
+        required: true
+        default: time-shift-forward
+        options:
+          - time-shift-forward
+          - network-delay-tikv
+          - pod-failure-tikv
+          - stress-memory-app1
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '*.yaml'
+      - '.github/workflows/chaos-mesh-ci.yaml'
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - '*.yaml'
+      - '.github/workflows/chaos-mesh-ci.yaml'
+
+jobs:
+  chaos-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1.10.0
+
+      - name: Print cluster information
+        run: |
+          kubectl cluster-info
+          kubectl get nodes -o wide
+          kubectl get pods -A
+          helm version
+          kubectl version
+
+      - name: Install Chaos Mesh
+        run: |
+          helm repo add chaos-mesh https://charts.chaos-mesh.org
+          helm repo update
+          helm upgrade --install chaos-mesh chaos-mesh/chaos-mesh \
+            --namespace chaos-mesh \
+            --create-namespace \
+            --wait \
+            --timeout 5m
+
+      - name: Wait for Chaos Mesh controller
+        run: |
+          kubectl wait \
+            --for=condition=Available \
+            deployment \
+            -l app.kubernetes.io/instance=chaos-mesh \
+            -n chaos-mesh \
+            --timeout=240s
+          kubectl get pods -n chaos-mesh
+
+      - name: Select scenario manifests
+        id: scenario
+        run: |
+          set -euo pipefail
+
+          SCENARIO="${{ github.event.inputs.scenario }}"
+          if [ -z "${SCENARIO:-}" ]; then
+            SCENARIO="time-shift-forward"
+          fi
+
+          case "$SCENARIO" in
+            time-shift-forward)
+              echo "target_manifest=test-pod-app1.yaml" >> "$GITHUB_OUTPUT"
+              echo "chaos_manifest=time-shift-forward.yaml" >> "$GITHUB_OUTPUT"
+              ;;
+            network-delay-tikv)
+              echo "target_manifest=test-pod-tikv.yaml" >> "$GITHUB_OUTPUT"
+              echo "chaos_manifest=networkchaos-delay-tikv.yaml" >> "$GITHUB_OUTPUT"
+              ;;
+            pod-failure-tikv)
+              echo "target_manifest=test-pod-tikv.yaml" >> "$GITHUB_OUTPUT"
+              echo "chaos_manifest=podchaos-pod-failure-tikv.yaml" >> "$GITHUB_OUTPUT"
+              ;;
+            stress-memory-app1)
+              echo "target_manifest=test-pod-app1.yaml" >> "$GITHUB_OUTPUT"
+              echo "chaos_manifest=stresschaos-memory-app1.yaml" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unsupported scenario: $SCENARIO"
+              exit 1
+              ;;
+          esac
+
+      - name: Deploy target pod
+        id: target
+        run: |
+          set -euo pipefail
+
+          TARGET_MANIFEST="${{ steps.scenario.outputs.target_manifest }}"
+          kubectl apply -f "$TARGET_MANIFEST"
+
+          TARGET_POD_NAME="$(kubectl get -f "$TARGET_MANIFEST" -o jsonpath='{.metadata.name}')"
+          TARGET_NAMESPACE="$(kubectl get -f "$TARGET_MANIFEST" -o jsonpath='{.metadata.namespace}')"
+
+          echo "target_pod=$TARGET_POD_NAME" >> "$GITHUB_OUTPUT"
+          echo "target_namespace=$TARGET_NAMESPACE" >> "$GITHUB_OUTPUT"
+
+          kubectl wait --for=condition=Ready pod/"$TARGET_POD_NAME" -n "$TARGET_NAMESPACE" --timeout=180s
+
+      - name: Apply chaos experiment
+        id: chaos
+        run: |
+          set -euo pipefail
+
+          CHAOS_MANIFEST="${{ steps.scenario.outputs.chaos_manifest }}"
+          CHAOS_RESOURCE="$(kubectl apply -f "$CHAOS_MANIFEST" -o name)"
+          CHAOS_NAME="${CHAOS_RESOURCE#*/}"
+
+          echo "chaos_manifest=$CHAOS_MANIFEST" >> "$GITHUB_OUTPUT"
+          echo "chaos_resource=$CHAOS_RESOURCE" >> "$GITHUB_OUTPUT"
+          echo "chaos_name=$CHAOS_NAME" >> "$GITHUB_OUTPUT"
+
+          kubectl get "$CHAOS_RESOURCE" -n chaos-mesh -o yaml
+
+      - name: Verify chaos status and events
+        run: |
+          set -euo pipefail
+
+          CHAOS_RESOURCE="${{ steps.chaos.outputs.chaos_resource }}"
+          CHAOS_NAME="${{ steps.chaos.outputs.chaos_name }}"
+
+          for i in $(seq 1 24); do
+            STATUS_JSON="$(kubectl get "$CHAOS_RESOURCE" -n chaos-mesh -o jsonpath='{.status}' || true)"
+            if [ -n "$STATUS_JSON" ]; then
+              echo "Chaos status has been populated"
+              break
+            fi
+            echo "Waiting for chaos status ($i/24)"
+            sleep 5
+          done
+
+          STATUS_JSON="$(kubectl get "$CHAOS_RESOURCE" -n chaos-mesh -o jsonpath='{.status}' || true)"
+          if [ -z "$STATUS_JSON" ]; then
+            echo "Chaos status is empty; failing the workflow"
+            kubectl describe "$CHAOS_RESOURCE" -n chaos-mesh || true
+            kubectl get events -n chaos-mesh --sort-by=.lastTimestamp | tail -n 60 || true
+            exit 1
+          fi
+
+          kubectl get "$CHAOS_RESOURCE" -n chaos-mesh -o yaml
+          kubectl get events -n chaos-mesh --field-selector involvedObject.name="$CHAOS_NAME" --sort-by=.lastTimestamp || true
+
+      - name: Cleanup resources
+        if: always()
+        run: |
+          TARGET_MANIFEST="${{ steps.scenario.outputs.target_manifest }}"
+          CHAOS_MANIFEST="${{ steps.scenario.outputs.chaos_manifest }}"
+
+          kubectl delete -f "$CHAOS_MANIFEST" --ignore-not-found=true || true
+          kubectl delete -f "$TARGET_MANIFEST" --ignore-not-found=true || true
+          kubectl get pods -n chaos-mesh || true

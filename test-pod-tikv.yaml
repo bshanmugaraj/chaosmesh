@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tikv-test-pod
+  namespace: chaos-mesh
+  labels:
+    app.kubernetes.io/component: tikv
+spec:
+  containers:
+    - name: tikv-test
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 3600"]
+  restartPolicy: Always

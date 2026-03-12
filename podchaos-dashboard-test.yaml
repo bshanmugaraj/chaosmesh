@@ -1,0 +1,14 @@
+apiVersion: chaos-mesh.org/v1alpha1
+kind: PodChaos
+metadata:
+  name: dashboard-pod-kill-test
+  namespace: chaos-mesh
+spec:
+  action: pod-kill
+  mode: one
+  selector:
+    namespaces:
+      - chaos-mesh
+    labelSelectors:
+      app.kubernetes.io/component: chaos-dashboard
+  duration: "30s"
